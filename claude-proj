@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""claude-proj — switch between Claude Code project sessions in iTerm2."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import colorsys
+import hashlib
+import os
+import shlex
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+REGISTRY = Path.home() / ".config/claude-proj/projects.toml"
+
+
+def load_registry() -> dict:
+    if not REGISTRY.exists():
+        return {}
+    return tomllib.loads(REGISTRY.read_text())
+
+
+def save_registry(data: dict) -> None:
+    REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for name, p in data.items():
+        lines.append(f"[{name}]")
+        for k in ("path", "icon", "color", "badge"):
+            if k in p:
+                v = str(p[k]).replace('"', '\\"')
+                lines.append(f'{k} = "{v}"')
+        lines.append("")
+    REGISTRY.write_text("\n".join(lines))
+
+
+def hex_to_rgb(h: str) -> tuple[int, int, int]:
+    h = h.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def style_current_tab(name: str, p: dict) -> None:
+    out = sys.stdout
+    icon = p.get("icon", "")
+    title = f"{icon} {name}".strip()
+    out.write(f"\033]0;{title}\a")
+    badge = p.get("badge") or f"{icon}\\n{name}"
+    b64 = base64.b64encode(badge.encode()).decode()
+    out.write(f"\033]1337;SetBadgeFormat={b64}\a")
+    if "color" in p:
+        try:
+            r, g, b = hex_to_rgb(p["color"])
+            for comp, val in [("red", r), ("green", g), ("blue", b)]:
+                out.write(f"\033]6;1;bg;{comp};brightness;{val}\a")
+        except (ValueError, IndexError):
+            pass
+    out.flush()
+
+
+def reset_current_tab() -> None:
+    out = sys.stdout
+    out.write("\033]1337;SetBadgeFormat=\a")
+    out.write("\033]6;1;bg;*;default\a")
+    out.flush()
+
+
+def applescript_quote(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def find_project_by_path(reg: dict, path: str) -> str | None:
+    path = str(Path(path).resolve())
+    for name, p in reg.items():
+        if p.get("path") and str(Path(p["path"]).resolve()) == path:
+            return name
+    return None
+
+
+def cmd_list(_args) -> None:
+    reg = load_registry()
+    if not reg:
+        print("Aucun projet. Utilise `claude-proj add` pour commencer.")
+        return
+    width = max(len(n) for n in reg)
+    for name, p in reg.items():
+        icon = p.get("icon", "  ")
+        path = p.get("path", "?")
+        color = p.get("color", "")
+        print(f"{icon}  {name:<{width}}  {color:<8}  {path}")
+
+
+def cmd_add(args) -> None:
+    reg = load_registry()
+    name = args.name or Path(os.getcwd()).name
+    if name in reg and not args.force:
+        print(f"Projet '{name}' existe déjà. --force pour écraser.", file=sys.stderr)
+        sys.exit(1)
+    reg[name] = {
+        "path": args.path or os.getcwd(),
+        "icon": args.icon or "📁",
+        "color": args.color or "#6b7280",
+        "badge": args.badge or name.upper(),
+    }
+    save_registry(reg)
+    print(f"✓ Ajouté : {reg[name]['icon']} {name}  ({reg[name]['path']})")
+
+
+def cmd_remove(args) -> None:
+    reg = load_registry()
+    if args.name not in reg:
+        print(f"Projet '{args.name}' introuvable.", file=sys.stderr)
+        sys.exit(1)
+    del reg[args.name]
+    save_registry(reg)
+    print(f"✓ Supprimé : {args.name}")
+
+
+def cmd_here(args) -> None:
+    reg = load_registry()
+    name = args.name
+    if not name:
+        name = find_project_by_path(reg, os.getcwd())
+        if not name:
+            print("Aucun projet ne correspond au répertoire courant.", file=sys.stderr)
+            print(f"Spécifie un nom : `claude-proj here <name>`", file=sys.stderr)
+            sys.exit(1)
+    if name not in reg:
+        print(f"Projet '{name}' introuvable.", file=sys.stderr)
+        sys.exit(1)
+    style_current_tab(name, reg[name])
+
+
+def cmd_reset(_args) -> None:
+    reset_current_tab()
+
+
+def auto_color(name: str) -> str:
+    """Deterministic visible color from project name (HSL → hex)."""
+    h_bytes = hashlib.md5(name.encode()).digest()
+    hue = int.from_bytes(h_bytes[:2], "big") / 65535.0
+    r, g, b = colorsys.hls_to_rgb(hue, 0.55, 0.55)
+    return "#{:02x}{:02x}{:02x}".format(int(r * 255), int(g * 255), int(b * 255))
+
+
+def cmd_import(args) -> None:
+    base = Path(args.dir).expanduser().resolve()
+    if not base.is_dir():
+        print(f"Pas un répertoire : {base}", file=sys.stderr)
+        sys.exit(1)
+
+    reg = load_registry()
+    candidates = sorted(
+        d for d in base.iterdir()
+        if d.is_dir() and not d.name.startswith(".")
+    )
+
+    if args.all:
+        chosen = [d.name for d in candidates if d.name not in reg or args.force]
+    else:
+        lines = []
+        for d in candidates:
+            marker = "[déjà] " if d.name in reg else "       "
+            lines.append(f"{marker}{d.name}")
+        try:
+            result = subprocess.run(
+                ["fzf", "--multi", "--prompt=import> ", "--height=80%", "--reverse",
+                 "--header=TAB pour cocher, ENTRÉE pour valider"],
+                input="\n".join(lines),
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            print("fzf manquant. Installe via `brew install fzf` ou utilise --all.", file=sys.stderr)
+            sys.exit(1)
+        chosen = []
+        for line in result.stdout.strip().split("\n"):
+            if not line:
+                continue
+            chosen.append(line[7:].strip())
+
+    added = 0
+    skipped = 0
+    for name in chosen:
+        if name in reg and not args.force:
+            skipped += 1
+            continue
+        reg[name] = {
+            "path": str(base / name),
+            "icon": args.icon or "📁",
+            "color": auto_color(name),
+            "badge": name.upper()[:8],
+        }
+        added += 1
+
+    save_registry(reg)
+    print(f"✓ {added} ajouté(s)" + (f", {skipped} ignoré(s) (déjà existants)" if skipped else ""))
+
+
+def cmd_lookup(args) -> None:
+    """Print 'icon|name|color|badge' for given/current pwd, empty if no match."""
+    reg = load_registry()
+    path = args.path or os.getcwd()
+    name = find_project_by_path(reg, path)
+    if not name:
+        return
+    p = reg[name]
+    icon = p.get("icon", "")
+    color = p.get("color", "")
+    badge = p.get("badge", "")
+    print(f"{icon}|{name}|{color}|{badge}")
+
+
+def cmd_edit(_args) -> None:
+    REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    if not REGISTRY.exists():
+        REGISTRY.write_text("")
+    editor = os.environ.get("EDITOR", "vi")
+    subprocess.run([editor, str(REGISTRY)])
+
+
+def pick_with_fzf(reg: dict) -> str | None:
+    lines = []
+    for name, p in reg.items():
+        icon = p.get("icon", "📁")
+        lines.append(f"{icon} {name}")
+    try:
+        result = subprocess.run(
+            ["fzf", "--prompt=claude-proj> ", "--height=40%", "--reverse"],
+            input="\n".join(lines),
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        print("fzf manquant. Installe via `brew install fzf` ou passe le nom directement.", file=sys.stderr)
+        sys.exit(1)
+    chosen = result.stdout.strip()
+    if not chosen:
+        return None
+    parts = chosen.split(" ", 1)
+    return parts[1] if len(parts) > 1 else parts[0]
+
+
+def cmd_launch(args) -> None:
+    reg = load_registry()
+    if not reg:
+        print("Aucun projet. Utilise `claude-proj add` d'abord.", file=sys.stderr)
+        sys.exit(1)
+
+    name = args.name
+    if not name:
+        name = pick_with_fzf(reg)
+        if not name:
+            return
+
+    if name not in reg:
+        print(f"Projet '{name}' introuvable.", file=sys.stderr)
+        sys.exit(1)
+
+    p = reg[name]
+    path = p.get("path")
+    if not path or not Path(path).exists():
+        print(f"Chemin invalide pour '{name}': {path}", file=sys.stderr)
+        sys.exit(1)
+
+    inner = f"cd {shlex.quote(path)} && claude-proj here {shlex.quote(name)} && clear"
+    if not args.no_claude:
+        inner += " && claude"
+
+    osa = f"""
+    tell application "iTerm2"
+      activate
+      tell current window
+        create tab with default profile
+        tell current session
+          write text {applescript_quote(inner)}
+        end tell
+      end tell
+    end tell
+    """
+    result = subprocess.run(["osascript", "-e", osa], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"Erreur osascript : {result.stderr}", file=sys.stderr)
+        sys.exit(1)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="claude-proj",
+        description="Switch between Claude Code project sessions in iTerm2.",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_launch = sub.add_parser("launch", help="Lancer un projet (défaut)")
+    p_launch.add_argument("name", nargs="?")
+    p_launch.add_argument("--no-claude", action="store_true", help="N'exécute pas claude")
+    p_launch.set_defaults(func=cmd_launch)
+
+    p_list = sub.add_parser("list", aliases=["ls"], help="Lister les projets")
+    p_list.set_defaults(func=cmd_list)
+
+    p_add = sub.add_parser("add", help="Ajouter un projet (par défaut: cwd)")
+    p_add.add_argument("name", nargs="?", help="Nom (défaut: nom du dossier)")
+    p_add.add_argument("--path", help="Chemin (défaut: pwd)")
+    p_add.add_argument("--icon", help="Emoji")
+    p_add.add_argument("--color", help="Couleur hex (#rrggbb)")
+    p_add.add_argument("--badge", help="Texte du badge")
+    p_add.add_argument("--force", action="store_true", help="Écraser si existe")
+    p_add.set_defaults(func=cmd_add)
+
+    p_rm = sub.add_parser("remove", aliases=["rm"], help="Supprimer un projet")
+    p_rm.add_argument("name")
+    p_rm.set_defaults(func=cmd_remove)
+
+    p_here = sub.add_parser("here", help="Styliser l'onglet courant")
+    p_here.add_argument("name", nargs="?", help="Nom (défaut: auto par pwd)")
+    p_here.set_defaults(func=cmd_here)
+
+    p_reset = sub.add_parser("reset", help="Retirer le style de l'onglet courant")
+    p_reset.set_defaults(func=cmd_reset)
+
+    p_import = sub.add_parser("import", help="Importer plusieurs projets depuis un répertoire")
+    p_import.add_argument("dir", help="Répertoire à scanner (ex: ~/repo)")
+    p_import.add_argument("--all", action="store_true", help="Tout importer sans fzf")
+    p_import.add_argument("--icon", help="Emoji par défaut (sinon 📁)")
+    p_import.add_argument("--force", action="store_true", help="Écraser les existants")
+    p_import.set_defaults(func=cmd_import)
+
+    p_lookup = sub.add_parser("_lookup", help=argparse.SUPPRESS)
+    p_lookup.add_argument("--path")
+    p_lookup.set_defaults(func=cmd_lookup)
+
+    p_edit = sub.add_parser("edit", help="Éditer la registry dans $EDITOR")
+    p_edit.set_defaults(func=cmd_edit)
+
+    # Si aucun argument OU 1er arg n'est ni un sous-commande ni un flag,
+    # on traite comme `launch [name]`
+    known = {"launch", "list", "ls", "add", "remove", "rm", "here", "reset", "edit", "import", "_lookup", "-h", "--help"}
+    if len(sys.argv) == 1 or sys.argv[1] not in known:
+        sys.argv.insert(1, "launch")
+
+    args = parser.parse_args()
+    if not hasattr(args, "func"):
+        parser.print_help()
+        sys.exit(1)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

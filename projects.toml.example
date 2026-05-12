@@ -1,0 +1,27 @@
+# Example registry for claude-proj.
+# The real file lives at ~/.config/claude-proj/projects.toml
+# and is managed by `claude-proj add`, `claude-proj import`, `claude-proj edit`.
+#
+# One section per project. Keys:
+#   path  — absolute path to the project directory (required)
+#   icon  — an emoji shown in the tab title (optional)
+#   color — tab background color as #rrggbb hex (optional)
+#   badge — short text shown as the iTerm2 badge (optional)
+
+[my-app]
+path = "/Users/you/repo/my-app"
+icon = "🚀"
+color = "#10b981"
+badge = "MY-APP"
+
+[notes]
+path = "/Users/you/repo/notes"
+icon = "📝"
+color = "#3b82f6"
+badge = "NOTES"
+
+[website]
+path = "/Users/you/code/website"
+icon = "🌐"
+color = "#cb4d69"
+badge = "WEB"
