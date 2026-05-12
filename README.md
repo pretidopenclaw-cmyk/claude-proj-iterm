@@ -6,7 +6,7 @@ Running several `claude` sessions across different repos in different tabs gets 
 
 ## Features
 
-- **Per-project tab styling** — colored tab background, title, and iTerm2 badge.
+- **Per-project tab styling** — colored tab (iTerm2 tab color), title, and iTerm2 badge.
 - **One-command launch** — `claude-proj sendy` opens a new iTerm2 tab in `~/repo/sendy`, styles it, and runs `claude`.
 - **Auto-restyle on `cd`** — a zsh hook re-applies the right visuals whenever you `cd` into a registered project (and clears them when you leave).
 - **`fzf` picker** — run `claude-proj` with no arguments to pick a project interactively.
@@ -81,7 +81,7 @@ color = "#10b981"
 badge = "SENDY"
 ```
 
-- **Styling** is done with terminal escape sequences: `ESC]0;…` (tab/window title), `ESC]1337;SetBadgeFormat=<base64>` (iTerm2 badge), and `ESC]6;1;bg;{red,green,blue};brightness;N` (iTerm2 tab background color).
+- **Styling** is done with terminal escape sequences: `ESC]0;…` (window/tab title — OSC 0), `ESC]1337;SetBadgeFormat=<base64>` (iTerm2 badge — OSC 1337), and `ESC]6;1;bg;{red,green,blue};brightness;N` (iTerm2 *tab color* — OSC 6, one sequence per RGB component; `reset` sends `ESC]6;1;bg;*;default`).
 - **`launch`** drives iTerm2 via AppleScript (`osascript`): it creates a new tab and writes `cd <path> && claude-proj here <name> && clear && claude` into it.
 - **`import`** derives a stable color per project from `md5(name)` → HSL → hex, so the same name always gets the same color.
 - **`_lookup`** is a hidden subcommand that prints `icon|name|color|badge` for the current directory — it's what the zsh integration calls.
